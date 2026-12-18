@@ -1,23 +1,26 @@
 // Обрав Vue 3, бо підключається одним скриптом через CDN без Babel і має computed для автоперерахунку
 const API_URL = '/api/rates';
+const FETCH_TIMEOUT_MS = 5000;
 
 const STORAGE_KEY = 'converterHistory';
 const MIGRATED_KEY = 'historyMigrated';
 const DB_NAME = 'ConverterDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'history';
+const RATES_CACHE_STORE = 'ratesCache';
+const RATES_CACHE_KEY = 'latest';
+const RATES_CACHE_TTL_MS = 5 * 60 * 1000; // 5 хвилин
 
 const appState = {
-    rates: [
-        { id: 1, code: 'USD', rate: 1, pinned: false },
-        { id: 2, code: 'EUR', rate: 0.92, pinned: false },
-        { id: 3, code: 'UAH', rate: 41.5, pinned: false }
-    ],
+    rates: [],
     threshold: 10000,
     rateThreshold: 10,
-    metaBase: 'USD',
+    metaBase: '-',
     metaDate: '-',
-    ratesLoaded: false
+    ratesLoaded: false,
+    ratesStatus: 'missing', // 'fresh' | 'stale' | 'missing'
+    ratesFetchedAt: null,
+    ratesError: ''
 };
 
 function saveToLocalStorage(items) {
@@ -34,7 +37,7 @@ function loadFromLocalStorage() {
     }
 }
 
-// Відкриття IndexedDB і створення сховища history
+// Відкриття IndexedDB і створення сховищ history та ratesCache
 function openDB() {
     return new Promise((resolve, reject) => {
         const request = indexedDB.open(DB_NAME, DB_VERSION);
@@ -44,11 +47,113 @@ function openDB() {
             if (!db.objectStoreNames.contains(STORE_NAME)) {
                 db.createObjectStore(STORE_NAME, { keyPath: 'id', autoIncrement: true });
             }
+            if (!db.objectStoreNames.contains(RATES_CACHE_STORE)) {
+                db.createObjectStore(RATES_CACHE_STORE, { keyPath: 'id' });
+            }
         };
 
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);
     });
+}
+
+// Зберегти останні успішні курси у кеш IndexedDB
+async function saveRatesCache(data) {
+    const db = await openDB();
+    const record = {
+        id: RATES_CACHE_KEY,
+        base: data.base,
+        date: data.date,
+        rates: data.rates,
+        fetchedAt: Number.isFinite(data.fetchedAt) ? data.fetchedAt : Date.now()
+    };
+
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(RATES_CACHE_STORE, 'readwrite');
+        tx.objectStore(RATES_CACHE_STORE).put(record);
+        tx.oncomplete = () => resolve(record);
+        tx.onerror = () => reject(tx.error);
+    });
+}
+
+// Прочитати кешовані курси з IndexedDB
+async function loadRatesCache() {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(RATES_CACHE_STORE, 'readonly');
+        const request = tx.objectStore(RATES_CACHE_STORE).get(RATES_CACHE_KEY);
+        request.onsuccess = () => resolve(request.result || null);
+        request.onerror = () => reject(request.error);
+    });
+}
+
+async function safeSaveRatesCache(data) {
+    try {
+        return await saveRatesCache(data);
+    } catch (error) {
+        console.error('Не вдалося зберегти кеш курсів у IndexedDB:', error);
+        return null;
+    }
+}
+
+async function safeLoadRatesCache() {
+    try {
+        return await loadRatesCache();
+    } catch (error) {
+        console.error('Не вдалося прочитати кеш курсів із IndexedDB:', error);
+        return null;
+    }
+}
+
+function isCacheFresh(fetchedAt) {
+    return Number.isFinite(fetchedAt) && (Date.now() - fetchedAt) <= RATES_CACHE_TTL_MS;
+}
+
+function hasValidRatesObject(data) {
+    return Boolean(
+        data &&
+        typeof data === 'object' &&
+        data.rates &&
+        typeof data.rates === 'object' &&
+        Object.keys(data.rates).length > 0
+    );
+}
+
+function applyRatesPayload(data, status, fetchedAt) {
+    const pinnedCodes = new Set(
+        appState.rates.filter(item => item.pinned).map(item => item.code)
+    );
+
+    const nextRates = [];
+    let index = 1;
+    for (const [code, rate] of Object.entries(data.rates)) {
+        const numericRate = Number(rate);
+        if (Number.isFinite(numericRate) && numericRate > 0) {
+            nextRates.push({
+                id: index++,
+                code,
+                rate: numericRate,
+                pinned: pinnedCodes.has(code)
+            });
+        }
+    }
+
+    appState.rates = nextRates;
+    appState.metaBase = data.base || 'USD';
+    appState.metaDate = data.date || '-';
+    appState.ratesStatus = nextRates.length > 0 ? status : 'missing';
+    appState.ratesFetchedAt = nextRates.length > 0 && Number.isFinite(fetchedAt) ? fetchedAt : null;
+    appState.ratesLoaded = nextRates.length > 0;
+}
+
+function clearRatesState(errorMessage = '') {
+    appState.rates = [];
+    appState.metaBase = '-';
+    appState.metaDate = '-';
+    appState.ratesStatus = 'missing';
+    appState.ratesFetchedAt = null;
+    appState.ratesLoaded = false;
+    appState.ratesError = errorMessage;
 }
 
 // Додати запис в IndexedDB
@@ -137,35 +242,60 @@ async function loadHistoryData() {
 }
 
 function formatTime(timestamp) {
+    if (!Number.isFinite(timestamp)) {
+        return '-';
+    }
     return new Date(timestamp).toLocaleString('uk-UA');
 }
 
+// Запит курсів із таймаутом через AbortController і збереженням успішного результату в кеш
 async function fetchRates() {
-    const response = await fetch(API_URL);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
-    if (!response.ok) {
-        let serverMessage = `Сервер відповів кодом ${response.status}`;
-        try {
-            const errData = await response.json();
-            if (errData && errData.error) {
-                serverMessage = errData.error;
+    try {
+        const response = await fetch(API_URL, { signal: controller.signal });
+
+        if (!response.ok) {
+            let serverMessage = `Сервер відповів кодом ${response.status}`;
+            try {
+                const errData = await response.json();
+                if (errData && errData.error) {
+                    serverMessage = errData.error;
+                }
+            } catch (parseError) {
+                console.error(parseError);
             }
-        } catch (parseError) {
-            console.error(parseError);
+            throw new Error(serverMessage);
         }
-        throw new Error(serverMessage);
-    }
 
-    const data = await response.json();
-    appState.metaBase = data.base;
-    appState.metaDate = data.date;
-    appState.ratesLoaded = true;
-
-    for (const [code, rate] of Object.entries(data.rates)) {
-        const existing = appState.rates.find(item => item.code === code);
-        if (existing) {
-            existing.rate = rate;
+        const data = await response.json();
+        if (!hasValidRatesObject(data)) {
+            throw new Error('Сервер повернув некоректний формат курсів валют.');
         }
+
+        const fetchedAt = Date.now();
+        const payload = {
+            base: data.base || 'USD',
+            date: data.date || '-',
+            rates: data.rates,
+            fetchedAt
+        };
+
+        await safeSaveRatesCache(payload);
+        applyRatesPayload(payload, 'fresh', fetchedAt);
+        appState.ratesError = '';
+        return payload;
+    } catch (error) {
+        if (error && error.name === 'AbortError') {
+            throw new Error(`Перевищено час очікування відповіді сервера (${FETCH_TIMEOUT_MS / 1000} с).`);
+        }
+        if (error instanceof TypeError) {
+            throw new Error('Помилка мережі: не вдалося з’єднатися з сервером.');
+        }
+        throw error;
+    } finally {
+        clearTimeout(timeoutId);
     }
 }
 
@@ -180,32 +310,63 @@ const ConverterForm = {
             toUnit: 'UAH'
         };
     },
+    watch: {
+        rates: {
+            immediate: true,
+            handler(newRates) {
+                if (!Array.isArray(newRates) || newRates.length === 0) {
+                    return;
+                }
+                const codes = newRates.map(item => item.code);
+                if (!codes.includes(this.fromUnit)) {
+                    this.fromUnit = codes.includes('USD') ? 'USD' : codes[0];
+                }
+                if (!codes.includes(this.toUnit)) {
+                    this.toUnit = codes.includes('UAH') ? 'UAH' : (codes[1] || codes[0]);
+                }
+            }
+        }
+    },
     computed: {
+        hasRates() {
+            return Array.isArray(this.rates) && this.rates.length > 0;
+        },
         result() {
+            if (!this.hasRates) {
+                return null;
+            }
+
             const value = Number(this.amount);
-            if (!value || value <= 0) {
+            if (!Number.isFinite(value) || value <= 0) {
                 return 0;
             }
 
             const fromRate = this.rates.find(item => item.code === this.fromUnit);
             const toRate = this.rates.find(item => item.code === this.toUnit);
             if (!fromRate || !toRate) {
-                return 0;
+                return null;
             }
 
-            const amountInUSD = value / fromRate.rate;
-            return Number((amountInUSD * toRate.rate).toFixed(2));
+            const amountInBase = value / fromRate.rate;
+            return Number((amountInBase * toRate.rate).toFixed(2));
         }
     },
     methods: {
         swapUnits() {
+            if (!this.hasRates) {
+                return;
+            }
             const temp = this.fromUnit;
             this.fromUnit = this.toUnit;
             this.toUnit = temp;
         },
         saveToHistory() {
+            if (!this.hasRates || this.result === null) {
+                return;
+            }
+
             const value = Number(this.amount);
-            if (!value || value <= 0) {
+            if (!Number.isFinite(value) || value <= 0) {
                 return;
             }
 
@@ -224,24 +385,26 @@ const ConverterForm = {
             <form @submit.prevent="saveToHistory">
                 <div class="form-group">
                     <label for="amount-input">Введіть значення:</label>
-                    <input type="number" id="amount-input" v-model.number="amount" min="0.01" step="0.01" required>
+                    <input type="number" id="amount-input" v-model.number="amount" min="0.01" step="0.01" :disabled="!hasRates" required>
                 </div>
 
                 <div class="exchange-group">
                     <div class="currency-field">
                         <label for="from-currency">З валюти:</label>
-                        <select id="from-currency" v-model="fromUnit">
+                        <select id="from-currency" v-model="fromUnit" :disabled="!hasRates">
+                            <option v-if="!hasRates" value="">Курси недоступні</option>
                             <option v-for="item in rates" :key="item.id" :value="item.code">
                                 {{ item.code }}
                             </option>
                         </select>
                     </div>
 
-                    <button type="button" class="swap-btn" @click="swapUnits" aria-label="Поміняти місцями">⇅</button>
+                    <button type="button" class="swap-btn" @click="swapUnits" :disabled="!hasRates" aria-label="Поміняти місцями">⇅</button>
 
                     <div class="currency-field">
                         <label for="to-currency">У валюту:</label>
-                        <select id="to-currency" v-model="toUnit">
+                        <select id="to-currency" v-model="toUnit" :disabled="!hasRates">
+                            <option v-if="!hasRates" value="">Курси недоступні</option>
                             <option v-for="item in rates" :key="item.id" :value="item.code">
                                 {{ item.code }}
                             </option>
@@ -249,11 +412,13 @@ const ConverterForm = {
                     </div>
                 </div>
 
-                <button type="submit" class="convert-btn">Зберегти в історію</button>
+                <button type="submit" class="convert-btn" :disabled="!hasRates">Зберегти в історію</button>
             </form>
 
             <p class="result-box">
-                Результат: <span id="result">{{ result }} {{ toUnit }}</span>
+                Результат:
+                <span v-if="hasRates" id="result">{{ result }} {{ toUnit }}</span>
+                <span v-else id="result" class="result-unavailable">Курси валют недоступні</span>
             </p>
         </section>
     `
@@ -493,22 +658,60 @@ function renderHome(container) {
         },
         data() {
             return {
-                rates: appState.rates,
+                rates: appState.rates.map(item => ({ ...item })),
                 rateThreshold: appState.rateThreshold,
                 metaBase: appState.metaBase,
                 metaDate: appState.metaDate,
+                ratesStatus: appState.ratesStatus,
+                ratesFetchedAt: appState.ratesFetchedAt,
                 loading: false,
-                errorMessage: '',
+                errorMessage: appState.ratesError || '',
                 storageError: '',
                 lastSavedId: null,
-                lastSavedText: ''
+                lastSavedText: '',
+                isUnmounted: false,
+                ttlCheckTimer: null
             };
         },
+        computed: {
+            statusBadgeText() {
+                if (this.ratesStatus === 'fresh') {
+                    return 'Актуальні';
+                }
+                if (this.ratesStatus === 'stale') {
+                    return 'Застарілі';
+                }
+                return 'Відсутні';
+            },
+            formattedUpdatedAt() {
+                return formatTime(this.ratesFetchedAt);
+            }
+        },
         methods: {
+            syncFromAppState() {
+                if (this.isUnmounted) {
+                    return;
+                }
+                this.rates = appState.rates.map(item => ({ ...item }));
+                this.metaBase = appState.metaBase;
+                this.metaDate = appState.metaDate;
+                this.ratesStatus = appState.ratesStatus;
+                this.ratesFetchedAt = appState.ratesFetchedAt;
+            },
+            checkCacheExpiration() {
+                if (this.ratesStatus === 'fresh' && !isCacheFresh(this.ratesFetchedAt)) {
+                    appState.ratesStatus = 'stale';
+                    this.ratesStatus = 'stale';
+                }
+            },
             togglePin(id) {
                 const item = this.rates.find(r => r.id === id);
                 if (item) {
                     item.pinned = !item.pinned;
+                    const stateItem = appState.rates.find(r => r.id === id);
+                    if (stateItem) {
+                        stateItem.pinned = item.pinned;
+                    }
                 }
             },
             async addHistory(record) {
@@ -524,21 +727,47 @@ function renderHome(container) {
                     const all = await getAllItems();
                     const sorted = all.sort((a, b) => b.timestamp - a.timestamp);
                     saveToLocalStorage(sorted.slice(0, 10));
-                    this.lastSavedId = newId;
-                    this.lastSavedText = `${record.amount} ${record.from} = ${record.result} ${record.to}`;
+                    if (!this.isUnmounted) {
+                        this.lastSavedId = newId;
+                        this.lastSavedText = `${record.amount} ${record.from} = ${record.result} ${record.to}`;
+                    }
                 } catch (error) {
                     console.error(error);
-                    this.storageError = 'Не вдалося зберегти запис у IndexedDB. Збережено в localStorage.';
+                    if (!this.isUnmounted) {
+                        this.storageError = 'Не вдалося зберегти запис у IndexedDB. Збережено в localStorage.';
+                    }
                     const fallbackId = Date.now();
                     const current = loadFromLocalStorage();
                     current.unshift({ id: fallbackId, ...record });
                     saveToLocalStorage(current.slice(0, 10));
-                    this.lastSavedId = fallbackId;
-                    this.lastSavedText = `${record.amount} ${record.from} = ${record.result} ${record.to}`;
+                    if (!this.isUnmounted) {
+                        this.lastSavedId = fallbackId;
+                        this.lastSavedText = `${record.amount} ${record.from} = ${record.result} ${record.to}`;
+                    }
                 }
+            },
+            async initRates() {
+                if (appState.ratesLoaded && appState.ratesStatus === 'fresh' && isCacheFresh(appState.ratesFetchedAt)) {
+                    this.syncFromAppState();
+                    return;
+                }
+
+                const cached = await safeLoadRatesCache();
+                if (this.isUnmounted) {
+                    return;
+                }
+
+                if (hasValidRatesObject(cached)) {
+                    const cachedStatus = isCacheFresh(cached.fetchedAt) ? 'fresh' : 'stale';
+                    applyRatesPayload(cached, cachedStatus, cached.fetchedAt);
+                    this.syncFromAppState();
+                }
+
+                await this.loadRates();
             },
             async loadRates() {
                 this.errorMessage = '';
+                appState.ratesError = '';
                 if (this.$refs.errorEl) {
                     this.$refs.errorEl.textContent = '';
                 }
@@ -546,23 +775,55 @@ function renderHome(container) {
 
                 try {
                     await fetchRates();
-                    this.metaBase = appState.metaBase;
-                    this.metaDate = appState.metaDate;
+                    this.syncFromAppState();
                 } catch (error) {
-                    this.errorMessage = error.message || 'Не вдалося завантажити курси валют. Спробуйте пізніше.';
-                    if (this.$refs.errorEl) {
-                        // Вивід тексту помилки сервера
+                    const baseMessage = (error && error.message)
+                        ? error.message
+                        : 'Не вдалося завантажити курси валют. Спробуйте пізніше.';
+                    console.error(error);
+
+                    const cached = await safeLoadRatesCache();
+                    if (hasValidRatesObject(cached)) {
+                        applyRatesPayload(cached, 'stale', cached.fetchedAt);
+                        const staleMessage = `${baseMessage} Показано застарілі курси з кешу від ${formatTime(cached.fetchedAt)}.`;
+                        appState.ratesError = staleMessage;
+                        if (!this.isUnmounted) {
+                            this.errorMessage = staleMessage;
+                        }
+                    } else {
+                        const missingMessage = `${baseMessage} Актуальні курси валют недоступні.`;
+                        clearRatesState(missingMessage);
+                        if (!this.isUnmounted) {
+                            this.errorMessage = missingMessage;
+                        }
+                    }
+
+                    this.syncFromAppState();
+                    if (!this.isUnmounted && this.$refs.errorEl) {
+                        // Безпечний вивід тексту помилки через textContent
                         this.$refs.errorEl.textContent = this.errorMessage;
                     }
-                    console.error(error);
                 } finally {
-                    this.loading = false;
+                    if (!this.isUnmounted) {
+                        this.loading = false;
+                    }
                 }
             }
         },
         mounted() {
-            if (!appState.ratesLoaded) {
-                this.loadRates();
+            if (this.errorMessage && this.$refs.errorEl) {
+                this.$refs.errorEl.textContent = this.errorMessage;
+            }
+            this.ttlCheckTimer = setInterval(() => {
+                this.checkCacheExpiration();
+            }, 15000);
+            this.initRates();
+        },
+        beforeUnmount() {
+            this.isUnmounted = true;
+            if (this.ttlCheckTimer !== null) {
+                clearInterval(this.ttlCheckTimer);
+                this.ttlCheckTimer = null;
             }
         },
         template: `
@@ -598,17 +859,43 @@ function renderHome(container) {
             </section>
 
             <section class="converter-card">
-                <h2>Курси валют</h2>
+                <div class="rates-header">
+                    <h2>Курси валют</h2>
+                    <span
+                        id="rates-status-badge"
+                        class="rates-badge"
+                        :class="'rates-badge--' + ratesStatus"
+                        role="status"
+                        aria-live="polite"
+                    >
+                        <span class="rates-badge-dot" aria-hidden="true"></span>
+                        {{ statusBadgeText }}
+                    </span>
+                </div>
+
                 <div class="rates-controls">
-                    <p id="rates-meta">Базова валюта: {{ metaBase }}, дата: {{ metaDate }}</p>
+                    <div class="rates-meta-group">
+                        <p id="rates-meta">Базова валюта: {{ metaBase }}, дата курсу: {{ metaDate }}</p>
+                        <p v-if="ratesStatus === 'fresh' && ratesFetchedAt" id="rates-updated-at" class="rates-updated-at">
+                            Останнє оновлення: {{ formattedUpdatedAt }}
+                        </p>
+                        <p v-else-if="ratesStatus === 'stale' && ratesFetchedAt" id="rates-updated-at" class="rates-updated-at rates-updated-at--stale">
+                            Дані застарілі. Останнє успішне оновлення: {{ formattedUpdatedAt }}
+                        </p>
+                    </div>
                     <button type="button" id="refresh-btn" class="refresh-btn" :disabled="loading" @click="loadRates">
                         Оновити
                     </button>
                 </div>
+
                 <p v-if="loading" id="loading-status" class="status-text">Завантаження...</p>
                 <p ref="errorEl" id="error-message" class="error-text" v-show="errorMessage"></p>
 
-                <rates-list :items="rates" :threshold="rateThreshold" @toggle-pin="togglePin"></rates-list>
+                <p v-if="ratesStatus === 'missing' && !loading" id="rates-missing-notice" class="missing-notice">
+                    Актуальні курси валют недоступні. Перевірте роботу сервера та натисніть «Оновити».
+                </p>
+
+                <rates-list v-if="rates.length > 0" :items="rates" :threshold="rateThreshold" @toggle-pin="togglePin"></rates-list>
 
                 <p id="rates-count">Кількість валют у списку: {{ rates.length }}</p>
             </section>
@@ -621,6 +908,14 @@ function renderHome(container) {
 // Сторінка історії та графіка
 async function renderHistory(container, params, currentVersion) {
     container.innerHTML = '';
+
+    if (appState.rates.length === 0) {
+        const cached = await safeLoadRatesCache();
+        if (hasValidRatesObject(cached)) {
+            const cachedStatus = isCacheFresh(cached.fetchedAt) ? 'fresh' : 'stale';
+            applyRatesPayload(cached, cachedStatus, cached.fetchedAt);
+        }
+    }
 
     const { items, error } = await loadHistoryData();
     if (currentVersion !== renderVersion) {
@@ -680,6 +975,7 @@ async function renderHistory(container, params, currentVersion) {
                     const fromRate = appState.rates.find(r => r.code === item.from);
                     const toRate = appState.rates.find(r => r.code === item.to);
                     if (!fromRate || !toRate) {
+                        syncHistoryUI(latestItems, 'Курси валют недоступні для перерахунку операції.');
                         return;
                     }
 
